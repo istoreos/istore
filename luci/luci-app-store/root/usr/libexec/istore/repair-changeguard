@@ -1,0 +1,146 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+config_only=0
+if [ "${1:-}" = --config-only ]; then config_only=1; shift; fi
+if [ "$config_only" = 0 ] && [ "$#" != 0 ]; then
+    echo 'Usage: repair.run [--config-only [configuration-path]]' >&2
+    exit 1
+fi
+if [ "$config_only" = 0 ] && [ ! -e /etc/changeguard/config.json ] && [ ! -x /usr/sbin/changeguard_bin ]; then
+    echo '设备未安装设备保护组件，无需修复。'
+    exit 0
+fi
+# A subshell contains the helper's exec/exit and offline-install guard.
+(
+#!/bin/sh
+# Shared with the ChangeGuard package and the standalone rescue .run.
+# No daemon or package manager is called here: old package hooks must work first.
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+report=0
+if [ "${1:-}" = --report ]; then report=1; shift; fi
+config=${1:-/etc/changeguard/config.json}
+[ -e "$config" ] || [ -L "$config" ] || exit 0
+command -v ucode >/dev/null || {
+    echo 'ChangeGuard repair requires the existing ucode interpreter.' >&2
+    exit 1
+}
+ucode -D config_path="$config" -D repair_pid="$$" -D report_changed="$report" - <<'UCODE'
+import { readfile, realpath, stat, mkdir, open, chmod, chown, rename, unlink, stderr } from 'fs';
+
+function fail(message) { die('ChangeGuard config repair: ' + message + '\n'); }
+function load(path) {
+    let resolved = realpath(path);
+    if (!resolved) fail('configuration unavailable: ' + path);
+    let info = stat(resolved);
+    if (!info || info.type != 'file' || info.size > 1048576)
+        fail('not a regular configuration within 1 MiB: ' + path);
+    let body = readfile(resolved);
+    if (body == null) fail('cannot read: ' + path);
+    let value = json(body);
+    if (type(value) != 'object') fail('expected a JSON object: ' + path);
+    return { path: resolved, body, value, info };
+}
+
+let configs = [load(config_path)];
+let locator = configs[0].value;
+if (exists(locator, 'recoveryConfig')) {
+    let target = locator.recoveryConfig;
+    if (type(target) != 'string' || substr(target, 0, 1) != '/')
+        fail('invalid recoveryConfig locator');
+    for (let key in keys(locator))
+        if (key != 'recoveryConfig' && key != 'http') fail('unexpected locator field: ' + key);
+    let persistent = load(target);
+    if (persistent.path == configs[0].path || exists(persistent.value, 'recoveryConfig'))
+        fail('nested or cyclic recoveryConfig locator');
+    push(configs, persistent);
+}
+
+let changed = false;
+// Read and validate both files before changing either one.
+for (let item in configs) {
+    if (!exists(item.value, 'http')) continue;
+    let dir = item.path + '.repair.' + time() + '.' + repair_pid;
+    if (!mkdir(dir, 0700)) fail('cannot create backup directory beside ' + item.path);
+    let backup = dir + '/original.json';
+    let tmp = dir + '/config.new';
+    try {
+        let f = open(backup, 'wx', 0600);
+        if (!f) fail('cannot create backup');
+        let written = f.write(item.body);
+        f.flush();
+        let closed = f.close();
+        if (written != length(item.body) || !closed) fail('cannot save backup');
+        if (readfile(backup) != item.body) fail('backup verification failed');
+        delete item.value.http;
+        let output = sprintf('%J\n', item.value);
+        f = open(tmp, 'wx', 0600);
+        if (!f) fail('cannot create replacement');
+        written = f.write(output);
+        f.flush();
+        closed = f.close();
+        if (written != length(output) || !closed) fail('cannot write replacement');
+        if (readfile(tmp) != output) fail('replacement byte verification failed');
+        let check = json(readfile(tmp));
+        if (type(check) != 'object' || exists(check, 'http')) fail('replacement verification failed');
+        if (!chown(tmp, item.info.uid, item.info.gid) || !chmod(tmp, item.info.mode))
+            fail('cannot preserve ownership and permissions');
+        if (readfile(item.path) != item.body) fail('configuration changed concurrently; retry');
+        if (!rename(tmp, item.path)) fail('cannot replace configuration');
+        changed = true;
+        stderr.write('ChangeGuard: removed obsolete http field; backup: ' + backup + '\n');
+    }
+    catch (e) {
+        unlink(tmp);
+        // Keep any backup for diagnosis; never replace it on a subsequent run.
+        fail('repair failed for ' + item.path + ': ' + e);
+    }
+}
+if (report_changed && changed) print('changed\n');
+UCODE
+
+)
+
+# Migration is complete before any package manager is invoked.
+[ "$config_only" = 0 ] || exit 0
+echo '旧配置检查完成，正在恢复设备保护组件。'
+if [ -s /etc/apk/arch ]; then
+    # APK has no OPKG-style configure command. Reinstall reruns failed scripts.
+    is-opkg update
+    APK_CONFIG=/tmp/is-root/etc/apk.conf apk fix --reinstall linkspace changeguard
+else
+    for package in linkspace changeguard; do
+        if ! opkg status "$package" | grep -q '^Status: install .* installed$'; then
+            is-opkg update
+            is-opkg install --force-reinstall linkspace changeguard
+            break
+        fi
+    done
+    opkg configure linkspace
+    opkg configure changeguard
+    for package in linkspace changeguard; do
+        opkg status "$package" | grep -q '^Status: install .* installed$' || {
+            echo "包状态仍异常：$package" >&2
+            exit 1
+        }
+    done
+fi
+/etc/init.d/changeguard restart
+ready=0
+for attempt in 1 2 3 4 5; do
+    if response=$(/usr/bin/changeguard status); then
+        printf '%s\n' "$response"
+        if printf '%s' "$response" | ucode -e '
+            import { readfile } from "fs";
+            let value = json(readfile("/dev/stdin"));
+            if (value.result.controlConfigurationAvailable === false) exit(1);
+        '; then ready=1; break; fi
+    fi
+    sleep 1
+done
+[ "$ready" = 1 ] || {
+    echo '配置已处理，但设备保护服务仍异常，请保留本次日志联系支持。' >&2
+    exit 1
+}
+echo '修复成功，请返回应用市场重试更新。'

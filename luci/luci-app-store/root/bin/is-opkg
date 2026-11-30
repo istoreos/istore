@@ -373,6 +373,7 @@ else
 fi
 
 dotrun() {
+    mkdir -p /tmp/is-root/tmp || return 1
     local path="$1"
     [ -f "$path" ] || { echo "file not found: $path" >&2; return 1; }
     ls -l "$path"

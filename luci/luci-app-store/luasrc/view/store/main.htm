@@ -29,6 +29,12 @@
         v<%=id.version%>
     </a>
 </h2>
+<% if repair_available then %>
+<div class="cbi-section">
+    <button type="button" class="cbi-button" id="istore-guard-repair"><%:修复设备保护组件%></button>
+    <span id="istore-guard-repair-status" role="status" aria-live="polite"><%:应用安装因设备保护组件报错时使用；修复会重启该组件。%></span>
+</div>
+<% end %>
 <link rel="stylesheet" href="/luci-static/istore/style.css?v=<%=id.version%>">
 <div id="app">
 </div>
@@ -60,5 +66,34 @@ end
 %>
 </script>
 
+<% if repair_available then %>
+<script>
+(function () {
+    const button = document.getElementById('istore-guard-repair');
+    const status = document.getElementById('istore-guard-repair-status');
+    button.addEventListener('click', async function () {
+        button.disabled = true;
+        status.textContent = '<%:正在启动修复任务…%>';
+        try {
+            const response = await fetch('<%=repair_url%>', {
+                method: 'POST', credentials: 'same-origin',
+                body: new URLSearchParams({ token: window.token })
+            });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const result = await response.json();
+            if (result.code !== 0) throw new Error(result.stderr || result.stdout || '<%:无法启动修复任务%>');
+            status.textContent = '<%:修复任务已启动，请查看日志。%>';
+            window.istore_log(false, function () {
+                button.disabled = false;
+                status.textContent = '<%:修复任务已结束，请查看日志中的结果。%>';
+            });
+        } catch (error) {
+            button.disabled = false;
+            status.textContent = error.message;
+        }
+    });
+})();
+</script>
+<% end %>
 <script type="module" crossorigin src="/luci-static/istore/index.js?v=<%=id.version%>"></script>
 <%+footer%>

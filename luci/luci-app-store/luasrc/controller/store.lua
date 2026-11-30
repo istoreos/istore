@@ -29,6 +29,7 @@ function index()
 
     entry({"admin", "store", "check_self_upgrade"}, call("check_self_upgrade"))
     entry({"admin", "store", "do_self_upgrade"}, post("do_self_upgrade"))
+    entry({"admin", "store", "repair_changeguard"}, post("repair_changeguard"))
     entry({"admin", "store", "toggle_docker"}, post("toggle_docker"))
     entry({"admin", "store", "toggle_arch"}, post("toggle_arch"))
     entry({"admin", "store", "toggle_ipv4"}, post("toggle_ipv4"))
@@ -186,7 +187,7 @@ function store_index()
     if luci.sys.call("[ -f /www/luci-static/resources/luci.js ] >/dev/null 2>&1") == 0 then
         features[#features+1] = "luci-js"
     end
-    luci.template.render("store/main", {prefix=luci.dispatcher.build_url(unpack(page_index)),id=user_id(),lang=vue_lang(),user_config=user_config(),features=features})
+    luci.template.render("store/main", {prefix=luci.dispatcher.build_url(unpack(page_index)),id=user_id(),lang=vue_lang(),user_config=user_config(),features=features,repair_available=fs.access("/etc/changeguard/config.json") or fs.access("/usr/sbin/changeguard_bin"),repair_url=luci.dispatcher.build_url("admin","store","repair_changeguard")})
 end
 
 function store_dev()
@@ -236,6 +237,13 @@ function do_self_upgrade()
     }
     luci.http.prepare_content("application/json")
     luci.http.write_json(ret)
+end
+
+-- Explicit user-triggered rescue; never a prerequisite for other store actions.
+function repair_changeguard()
+    local code, out, err = is_exec("/usr/libexec/istore/repair-changeguard", true)
+    luci.http.prepare_content("application/json")
+    luci.http.write_json({code=code,stdout=out,stderr=err})
 end
 
 -- Internal action function
